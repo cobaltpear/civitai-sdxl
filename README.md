@@ -118,6 +118,7 @@ The image comes back as base64 in `output.images[0].data`.
 | Steps · CFG · sampler · scheduler | `workflow["3"].inputs.steps` / `cfg` / `sampler_name` / `scheduler` |
 | `input.remote_loras` | optional — LoRAs by link, see **LoRAs** below |
 | `input.baked_loras` | optional — which built-in LoRAs to use, see **LoRAs** below |
+| `input.remote_embeddings` | optional — embeddings (Textual Inversion) by link: `[{"name": "remote_<id>.safetensors", "url": "<download link>", "sha256": "<file sha256>"}]`, then write `embedding:remote_<id>` in the prompt or negative prompt — up to 8 |
 
 | Output | What it is |
 |---|---|
@@ -127,6 +128,10 @@ The image comes back as base64 in `output.images[0].data`.
 | `error` | why it failed (a wrong model, a LoRA that won't download…) — the job's status is `FAILED` |
 
 Each model has its own best settings — see its Civitai page (sampler, steps, CFG, clip skip, trigger words).
+
+### Face fix (optional)
+
+Add a line `FACE_FIX=on` to `civitai.env` in your copy and build again: the worker then also has ComfyUI-Impact-Pack's FaceDetailer, which finds each face and draws it again. [Cobalt Pear](https://cobaltpear.github.io/) shows **Face fix** under Fine-tune for a worker that has it (the worker says so in `output.features`). Without the line none of it is installed.
 
 ### LoRAs
 
