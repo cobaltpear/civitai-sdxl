@@ -6,11 +6,12 @@ WORKER=sdxl
 set -eu
 # civitai.env in your copy (made by Cobalt Pear's «Add your token» link) wins over the two Dockerfile lines
 if [ -f /setup/civitai.env ]; then
-  for k in CIVITAI_TOKEN CIVITAI_MODEL HF_TOKEN; do
+  for k in CIVITAI_TOKEN CIVITAI_MODEL HF_TOKEN FACE_FIX; do
     v=$(sed -n "s/^[[:space:]]*$k[[:space:]]*=//p" /setup/civitai.env | tr -d '\r"'"'"' ' | head -n 1)
     [ -z "$v" ] || eval "$k=\$v"
   done
 fi
+FACE_FIX=${FACE_FIX:-}
 export CIVITAI_TOKEN CIVITAI_MODEL HF_TOKEN WORKER
 case "${CIVITAI_MODEL:-}" in ""|PASTE_*) echo "ERROR: put the model in civitai.env (or at the top of the Dockerfile) — its Civitai page link or version number, or its Hugging Face link" >&2; exit 1;; esac
 
@@ -108,3 +109,22 @@ vpred_fix(dest, f"{version.get('model', {}).get('name')} {version.get('name')} {
 json.dump({"version": version["id"], "name": version.get("model", {}).get("name"), "file": f["name"], "base": base}, open("/comfyui/models/checkpoints/model.json", "w"))
 PY
 # SDXL-family models run on the ComfyUI of the base image as is
+# Face fix — optional: only with FACE_FIX=on in civitai.env (Cobalt Pear's «Face fix» then shows for this worker). Not on = none of this is installed.
+# ComfyUI-Impact-Pack's FaceDetailer and ComfyUI-Impact-Subpack's face finder with face_yolov8m from Bingsu/adetailer — pinned commits, version and file hash
+if [ "$FACE_FIX" = "on" ]; then
+  cd /comfyui
+  git clone -q https://github.com/ltdrdata/ComfyUI-Impact-Pack.git custom_nodes/ComfyUI-Impact-Pack
+  git -C custom_nodes/ComfyUI-Impact-Pack checkout -q d85521874f1f6491379840b87df31cb281b057e4
+  git clone -q https://github.com/ltdrdata/ComfyUI-Impact-Subpack.git custom_nodes/ComfyUI-Impact-Subpack
+  git -C custom_nodes/ComfyUI-Impact-Subpack checkout -q b4bf952cde06df01eb3deff27d6dc6a9fc9d464a
+  uv pip install --python /opt/venv/bin/python -r custom_nodes/ComfyUI-Impact-Pack/requirements.txt -r custom_nodes/ComfyUI-Impact-Subpack/requirements.txt "ultralytics==8.4.262"
+  mkdir -p models/ultralytics/bbox
+  python3 - <<'PY'
+import hashlib, urllib.request
+u = "https://huggingface.co/Bingsu/adetailer/resolve/53cc19de382014514d9d4038601d261a7faa9b7b/face_yolov8m.pt"
+d = urllib.request.urlopen(u, timeout=300).read()
+assert hashlib.sha256(d).hexdigest() == "717923c19b3f4bbf5250b728f1fa6b2cb72a33aed1d236ea9caf0e21ad943e5f", "face_yolov8m.pt hash mismatch"
+open("/comfyui/models/ultralytics/bbox/face_yolov8m.pt", "wb").write(d)
+print("face_yolov8m.pt OK")
+PY
+fi

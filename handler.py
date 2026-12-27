@@ -74,6 +74,98 @@ REMOTE_LORA_MAX = int(os.environ.get("REMOTE_LORA_MAX", 4))
 REMOTE_LORA_KEEP = int(os.environ.get("REMOTE_LORA_KEEP", max(4, REMOTE_LORA_MAX)))
 REMOTE_LORA_NAME = re.compile(r"remote_[A-Za-z0-9_-]{1,80}\.safetensors")
 
+# Embeddings (Textual Inversion) per request — input.remote_embeddings = [{"name", "url", "sha256"}], at most REMOTE_EMBEDDING_MAX (default 8)
+#   downloaded to models/embeddings (cached while the worker lives) and read from the prompt as «embedding:<name without .safetensors>»
+EMBEDDING_DIR = "/comfyui/models/embeddings"
+REMOTE_EMBEDDING_MAX = int(os.environ.get("REMOTE_EMBEDDING_MAX", 8))
+REMOTE_EMBEDDING_KEEP = max(16, REMOTE_EMBEDDING_MAX)
+
+
+def fetch_remote_embeddings(items):
+    """Download missing embeddings only. Returns an error string on failure, None on success."""
+    if not items:
+        return None
+    if not isinstance(items, list):
+        return "'remote_embeddings' must be a list"
+    if len(items) > REMOTE_EMBEDDING_MAX:
+        return (f"this worker takes at most {REMOTE_EMBEDDING_MAX} embeddings per picture — for more, set REMOTE_EMBEDDING_MAX "
+                "in the endpoint's environment variables")
+    os.makedirs(EMBEDDING_DIR, exist_ok=True)
+    for it in items:
+        name, url, digest = (it or {}).get("name"), (it or {}).get("url"), (it or {}).get("sha256")
+        if not (isinstance(name, str) and REMOTE_LORA_NAME.fullmatch(name) and isinstance(url, str)
+                and url.startswith("https://") and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+            return f"invalid remote_embeddings entry: {name!r}"
+        dest = os.path.join(EMBEDDING_DIR, name)
+        if os.path.exists(dest):
+            os.utime(dest)
+            continue
+        print(f"worker-comfyui - Downloading embedding {name}")
+        tmp, h = dest + ".part", hashlib.sha256()
+        try:
+            with requests.get(url, stream=True, timeout=(10, 120)) as r:
+                r.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        h.update(chunk)
+                        f.write(chunk)
+        except Exception as e:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            return f"embedding {name} download failed: {e}"
+        if h.hexdigest() != digest:
+            os.remove(tmp)
+            return f"embedding {name} sha256 mismatch"
+        os.replace(tmp, dest)
+    old = sorted((os.path.join(EMBEDDING_DIR, f) for f in os.listdir(EMBEDDING_DIR)
+                  if f.startswith(REMOTE_LORA_PREFIX) and f.endswith(".safetensors")), key=os.path.getmtime)
+    for o in old[:-REMOTE_EMBEDDING_KEEP]:
+        os.remove(o)
+    return None
+
+
+# A VAE per request — input.remote_vae = {"name", "url", "sha256"}: downloaded to models/vae (cached while the worker lives)
+#   and read by name from the workflow's VAELoader (a Civitai version whose VAE file is «required»)
+VAE_DIR = "/comfyui/models/vae"
+# Face fix is optional (FACE_FIX=on in civitai.env at build): its face finder is there only then
+FACE_MODEL = "/comfyui/models/ultralytics/bbox/face_yolov8m.pt"
+
+
+def fetch_remote_vae(it):
+    """Download the VAE if missing. Returns an error string on failure, None on success."""
+    if not it:
+        return None
+    name, url, digest = (it if isinstance(it, dict) else {}).get("name"), (it or {}).get("url"), (it or {}).get("sha256")
+    if not (isinstance(name, str) and REMOTE_LORA_NAME.fullmatch(name) and isinstance(url, str)
+            and url.startswith("https://") and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return f"invalid remote_vae: {name!r}"
+    os.makedirs(VAE_DIR, exist_ok=True)
+    dest = os.path.join(VAE_DIR, name)
+    if os.path.exists(dest):
+        os.utime(dest)
+        return None
+    print(f"worker-comfyui - Downloading VAE {name}")
+    tmp, h = dest + ".part", hashlib.sha256()
+    try:
+        with requests.get(url, stream=True, timeout=(10, 120)) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    h.update(chunk)
+                    f.write(chunk)
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return f"VAE {name} download failed: {e}"
+    if h.hexdigest() != digest:
+        os.remove(tmp)
+        return f"VAE {name} sha256 mismatch"
+    os.replace(tmp, dest)
+    old = sorted((os.path.join(VAE_DIR, f) for f in os.listdir(VAE_DIR) if f.startswith(REMOTE_LORA_PREFIX)), key=os.path.getmtime)
+    for o in old[:-4]:
+        os.remove(o)
+    return None
+
 
 def fetch_remote_loras(items):
     """Download missing LoRAs only. Returns an error string on failure, None on success."""
@@ -895,6 +987,12 @@ def handler(job):
     lora_error = fetch_remote_loras(job_input.get("remote_loras"))
     if lora_error:
         return {"error": lora_error}
+    vae_error = fetch_remote_vae(job_input.get("remote_vae"))
+    if vae_error:
+        return {"error": vae_error}
+    embedding_error = fetch_remote_embeddings(job_input.get("remote_embeddings"))
+    if embedding_error:
+        return {"error": embedding_error}
 
     # Upload input images if they exist
     if input_images:
@@ -1170,6 +1268,7 @@ def handler(job):
         if not_baked:
             final_result["warning"] = " · ".join(filter(None, [final_result.get("warning"), not_built(not_baked)]))
         final_result["built_in"] = [b["link"] for b in baked_loras()]  # the app learns which LoRAs this worker has
+        final_result["features"] = [f for f, on in (("face_fix", os.path.exists(FACE_MODEL)),) if on]  # the app shows these only for workers that have them
 
     if errors:
         final_result["errors"] = errors
